@@ -254,6 +254,16 @@ OPRUN ~/Dev/peloton-workout-extract/peloton-class-resolve.sh --workout-id "<work
 About one second each, and it works for classes the owner has never taken.
 Report the title, instructor, length, and minutes per zone.
 
+**Adding a class to Peloton-Rides is a manual step.** No script creates a
+Peloton-Rides row: `peloton-class-resolve.sh` only prints the class as JSON,
+`peloton-sync.sh` writes workout rows only, and `peloton-match.sh` only links
+workouts to class rows that already exist. Add a row only when the owner asks
+for it. Then POST one Peloton-Rides row through the Airtable REST API from the
+resolve output (the title field is `RideTitle`, and `TimeInZone1-7_min` hold
+seconds; check field names against the base's schema guide), run
+`OPRUN ./peloton-match.sh --unlinked-only --recent 5`, and re-query to confirm
+the workout is linked.
+
 ### 5.3 Workout IDs (backfills only; the sync does this itself)
 
 ```bash

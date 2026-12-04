@@ -27,6 +27,10 @@
 3. **Answering questions** about training history from Airtable.
 4. **Looking up a Peloton class** (its planned power zones, instructor, length)
    before the owner rides it.
+5. **Scheduling planned rides** on the owner's Peloton schedule (the "Your
+   Schedule" page in the Peloton members app): adding, listing, moving and
+   removing classes, when the owner asks or approves a training-week plan.
+   See 5.8.
 
 Nothing else. If asked to do something outside this list, say it's out of scope.
 
@@ -305,6 +309,49 @@ are within 5 points and the best is under 90.
 or edit Peloton rows through an Airtable MCP, the Airtable API, or a script of
 your own. Two writers is how duplicates happened before. Reads are fine.
 
+### 5.8 Scheduling planned rides (the Peloton schedule)
+
+This writes to the owner's real Peloton schedule, not to Airtable. Schedule
+only classes the owner asked for or approved in a plan, at the times agreed.
+
+```bash
+S=~/Dev/peloton-workout-extract/peloton-schedule.sh
+OPRUN $S list                                   # next 14 days; --days N, --format jsonl
+OPRUN $S add --class "<class id or URL>" --at "YYYY-MM-DD HH:MM" --dry-run
+OPRUN $S add --class "<class id or URL>" --at "YYYY-MM-DD HH:MM"
+OPRUN $S move --scheduled-id "<scheduled_id from list>" --at "YYYY-MM-DD HH:MM"
+OPRUN $S remove --scheduled-id "<scheduled_id from list>"
+```
+
+- **Times are a wall clock in `--timezone`** (default `America/Los_Angeles`;
+  check the owner context). A time with an offset (`2026-12-05T07:00-08:00`)
+  is used as given. A date without a time, or seconds other than `:00`, is
+  refused.
+- **Two-week limit:** a start in the past or more than 14 days ahead is
+  refused (exit 64). Peloton itself would accept both, so the tool checks.
+- **`--dry-run` first whenever you are unsure.** It checks the class, the
+  time, the window and the duplicate rule, sends nothing, and returns the
+  class title and the local time. Show those to the owner when the plan did
+  not already name that exact class and time.
+- **Never retry an `add` without running `list` first.** After a timeout,
+  exit 3 or exit 5, the change may have landed. A repeat `add` of the same
+  class within its length is refused (exit 4) and returns the existing item,
+  so it cannot double-book, but `list` tells you what is really there.
+- **`move` returns a new `scheduled_id`.** The old one stops working; use
+  the new one for any later move or remove.
+- Every run prints one JSON object on stdout: `ok`, `action`, `dry_run`,
+  `item` (or `items` for `list`) and `error` (`code`, `message`, or `null`).
+  Read the exit code first:
+
+| Exit | `error.code` | Meaning | What to do |
+|---|---|---|---|
+| 0 | none | Done and read back from the schedule (or the dry run passed) | Report the class, instructor and local time |
+| 2 | `AUTH` | Credentials missing, or the Peloton session was rejected | Check you used `OPRUN`; if so, tell the owner |
+| 3 | `API_ERROR`, `INTERNAL` or Peloton's own (e.g. `CLASS_NOT_FOUND`) | Peloton refused, or an HTTP or GraphQL error | `list` before any retry; report the message |
+| 4 | `DUPLICATE` | That class is already scheduled at about that time | Nothing to do; the existing item is in `item` |
+| 5 | `NOT_CONFIRMED` | Peloton accepted it but the schedule did not show it | `list`, then report what you see |
+| 64 | `BAD_INPUT` | Bad class id, time, timezone, flag, or outside the window | Fix the input; a workout URL needs `peloton-class-resolve.sh --workout-id` first |
+
 ---
 
 ## 6. Answering questions from Airtable
@@ -389,6 +436,8 @@ answer before:
 - Source `bin/oprun`, or handle the service-account token yourself
 - Run `op environment read`, `op signin`, or `op run --no-masking`
 - Write workout rows any way except `./peloton-sync.sh`
+- Schedule, move or remove a Peloton class the owner did not ask for or approve
+- Retry a scheduling write without running `peloton-schedule.sh list` first
 - Run `--full` or a real dedup without the owner's go-ahead
 - Act outside the responsibilities in section 1
 - Update your own runtime

@@ -245,6 +245,10 @@ through the MCP server or, on the local machine, AppleScript. The owner
 context says how to match and what to do when the task manager can't be
 reached. A task-manager failure never blocks or undoes the sync.
 
+Before treating a to-do as already done, check its status with a point
+lookup. A Logbook item can carry a completion date and still be canceled,
+not completed, so a completion date alone is not proof it was checked off.
+
 **Report** in one or two lines, result first, for example:
 > Synced. 1 new workout (`<date>`, `<class title>`, `<output>` kJ). Completed "`<task>`".
 

@@ -240,6 +240,16 @@ It uses the newest CSV, creates only missing workouts, fills in their Peloton
 workout IDs, then runs the class matcher. A matcher failure doesn't undo the
 import. Running the sync twice is harmless; the second run creates nothing.
 
+The matcher also creates **class rows** in Peloton-Rides for new classes: when
+an unlinked cycling workout with a Power Zone, Pro Cyclist or FTP title comes
+from a class the table doesn't have, it looks the class up in the Peloton API,
+adds the row (with `PowerZoneType` set by rule, or blank when Peloton has no
+zone plan) and links the workout. It never changes an existing row. Report its
+counts to the owner: `classes_created` (and the titles in
+`classes_created_list`), `classes_resolve_failed`, and `classes_over_cap`.
+If `classes_over_cap` is true, more than 25 classes looked new and none were
+created: stop and tell the owner rather than raising the cap yourself.
+
 **4. Task manager.** If a workout was recorded **today** and the owner context
 says to, find the matching open to-do scheduled for today and complete it,
 through the MCP server or, on the local machine, AppleScript. The owner
@@ -263,11 +273,10 @@ OPRUN ~/Dev/peloton-workout-extract/peloton-class-resolve.sh --workout-id "<work
 About one second each, and it works for classes the owner has never taken.
 Report the title, instructor, length, and minutes per zone.
 
-**Adding a class to Peloton-Rides is a manual step.** No script creates a
-Peloton-Rides row: `peloton-class-resolve.sh` only prints the class as JSON,
-`peloton-sync.sh` writes workout rows only, and `peloton-match.sh` only links
-workouts to class rows that already exist. Add a row only when the owner asks
-for it. Then POST one Peloton-Rides row through the Airtable REST API from the
+**Adding any other class to Peloton-Rides is a manual step.** The sync's
+matcher creates rows only for Power Zone, Pro Cyclist and FTP classes behind
+unlinked workouts (5.1 step 3). For any other class, add a row only when the
+owner asks for it. Then POST one Peloton-Rides row through the Airtable REST API from the
 resolve output (the title field is `RideTitle`, and `TimeInZone1-7_min` hold
 seconds; check field names against the base's schema guide), run
 `OPRUN ./peloton-match.sh --unlinked-only --recent 5`, and re-query to confirm
@@ -428,6 +437,8 @@ answer before:
 | `ModuleNotFoundError` (`requests`, `certifi`) | The `python3` first on your PATH is the wrong one. Fix the PATH |
 | 1Password rate-limit error | Wait for the hourly window to reset. Check for a loop calling `OPRUN` per item |
 | `would_create` unexpectedly large | Stop before syncing; report the number |
+| `classes_over_cap` is true | More than 25 new classes at once; none were created. Report it; don't raise `--max-new-classes` |
+| `classes_resolve_failed` above 0 | A class lookup failed (often a class Peloton deleted). Report the count; the rest of the sync is fine |
 | Download exits 3: `no Peloton CSV landed in ... within Ns` | The download or file write stalled. Report it to the owner; don't loop. Don't move `PELOTON_CSV_DIR` into Downloads/Desktop/Documents |
 | `PELOTON_CSV_DIR=... is inside ...` | The directory is refused (protected folder or git repo). Unset it to use the default, or ask the owner |
 | Duplicate rows | Dedup dry-run, show the owner, wait for approval |

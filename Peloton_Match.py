@@ -78,6 +78,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 # Base/table IDs come from peloton-sync.conf (overridable via
 # ~/.peloton-sync.conf, env vars, or the CLI flags below).
 
+import class_rows
 import workout_id_lookup
 from peloton_config import load_config
 
@@ -87,6 +88,8 @@ PELOTON_TABLE_ID = _CFG.get("PELOTON_TABLE_ID", "")       # Peloton (workout his
 RIDES_TABLE_ID = _CFG.get("PELOTON_RIDES_TABLE_ID", "")   # Peloton-Rides (class metadata)
 TYPE_TABLE_ID = _CFG.get("PELOTON_TYPE_TABLE_ID", "")     # Peloton_type (for Power Zone hint)
 WORKOUT_IDS_CMD = _CFG.get("PELOTON_WORKOUT_IDS_CMD", "")  # sibling extract repo helper
+INSTRUCTOR_TABLE_ID = _CFG.get("PELOTON_INSTRUCTOR_TABLE_ID", "")  # Peloton_Instructor lookup
+CLASS_RESOLVE_CMD = _CFG.get("PELOTON_CLASS_RESOLVE_CMD", "")      # sibling extract repo helper
 
 # Thresholds
 AUTO_MATCH_THRESHOLD = 80          # mirrors the extension
@@ -527,10 +530,91 @@ def load_class_map(enabled: bool, helper_cmd: Optional[str]) -> Dict[str, Option
     return class_map
 
 
+def create_missing_classes(
+    session: Any, base_id: str, rides_table_id: str,
+    workout_recs: List[Dict[str, Any]], class_map: Dict[str, Optional[str]],
+    class_index: Dict[str, List[str]], rides: List["Ride"], ride_titles: Dict[str, str],
+    *, dry_run: bool, enabled: bool, instructor_table_id: Optional[str],
+    helper_cmd: Optional[str], max_new: int,
+) -> Dict[str, Any]:
+    """Add Peloton-Rides rows for classes behind unlinked workouts (#42).
+
+    Create-only: a class already claimed by any row is skipped, and no existing
+    row is touched. New rows are added to `rides` and `class_index` in place, so
+    the deterministic class-ID path below links their workouts in this same run.
+    On a dry run they are added in memory only, under `new:<class_id>` ids.
+    """
+    counts: Dict[str, Any] = {
+        "classes_new": 0, "classes_created": 0, "classes_resolve_failed": 0,
+        "classes_over_cap": False, "classes_created_list": [],
+    }
+    if not enabled:
+        return counts
+    new = class_rows.find_new_classes(workout_recs, class_map, class_index)
+    counts["classes_new"] = len(new)
+    if not new:
+        return counts
+    if len(new) > max_new:
+        counts["classes_over_cap"] = True
+        eprint(f"Warning: {len(new)} new classes is more than --max-new-classes "
+               f"{max_new}; creating none. Run a reviewed backfill instead.")
+        return counts
+    helper = class_rows.resolve_helper(helper_cmd)
+    if not helper:
+        eprint("No class-resolve helper found; not creating class rows.")
+        counts["classes_resolve_failed"] = len(new)
+        return counts
+
+    instructor_ids: Dict[str, str] = {}
+    if instructor_table_id:
+        for rec in fetch_records(session, base_id, instructor_table_id, ["Name"]):
+            name = str(rec.get("fields", {}).get("Name") or "").strip().lower()
+            if name:
+                instructor_ids.setdefault(name, rec["id"])
+
+    to_create = []
+    for class_id in new:
+        record = class_rows.resolve_class(helper, class_id)
+        if record.get("error"):
+            counts["classes_resolve_failed"] += 1
+            eprint(f"  [class not created] {class_id}: {record['error']}")
+            continue
+        to_create.append(class_rows.build_ride_fields(record, instructor_ids))
+
+    url = f"https://api.airtable.com/v0/{base_id}/{rides_table_id}"
+    for batch in chunked(to_create, 10):
+        if dry_run:
+            created = [{"id": f"new:{f['ClassID']}", "fields": f} for f in batch]
+        else:
+            resp = airtable_request(session, "POST", url,
+                                    json_payload={"records": [{"fields": f} for f in batch]})
+            if resp.status_code >= 400:
+                eprint(f"  Class create error: {resp.status_code} {resp.text[:500]}")
+                continue
+            created = resp.json().get("records", [])
+        for rec in created:
+            ride = Ride(rec)
+            rides.append(ride)
+            class_index.setdefault(ride.class_id, []).append(ride.id)
+            ride_titles[ride.id] = ride.title
+            counts["classes_created"] += 1
+            f = rec.get("fields", {})
+            counts["classes_created_list"].append({
+                "class_timestamp": f.get("ClassTimestamp"), "title": f.get("RideTitle"),
+                "power_zone_type": f.get("PowerZoneType"), "class_id": f.get("ClassID")})
+            eprint(f"  [{'would create' if dry_run else 'created'} class] "
+                   f"{f.get('ClassTimestamp')} | {f.get('RideTitle')} | {f.get('PowerZoneType') or 'type blank'}")
+    return counts
+
+
 def run(token: str, base_id: str, peloton_table_id: str, rides_table_id: str,
         type_table_id: str, dry_run: bool, unlinked_only: bool,
         recent: Optional[int], class_ids: bool = True,
-        workout_ids_cmd: Optional[str] = None) -> Dict[str, Any]:
+        workout_ids_cmd: Optional[str] = None,
+        create_classes: bool = True,
+        instructor_table_id: Optional[str] = None,
+        class_resolve_cmd: Optional[str] = None,
+        max_new_classes: int = class_rows.DEFAULT_MAX_NEW_CLASSES) -> Dict[str, Any]:
     import requests
     session = requests.Session()
     session.headers.update({
@@ -553,6 +637,12 @@ def run(token: str, base_id: str, peloton_table_id: str, rides_table_id: str,
     if contested:
         eprint(f"Note: {len(contested)} class IDs are claimed by more than one "
                f"Peloton-Rides row; those fall back to scoring.")
+
+    class_counts = create_missing_classes(
+        session, base_id, rides_table_id, workout_recs, class_map, class_index,
+        rides, ride_titles, dry_run=dry_run, enabled=create_classes and bool(class_map),
+        instructor_table_id=instructor_table_id, helper_cmd=class_resolve_cmd,
+        max_new=max_new_classes)
 
     # Two distinct dates per workout:
     #  - match_date: when the CLASS aired — the join key against Peloton-Rides.
@@ -714,6 +804,7 @@ def run(token: str, base_id: str, peloton_table_id: str, rides_table_id: str,
 
     summary = {
         **counts,
+        **class_counts,
         "updates_prepared": len(updates),
         "batches_sent": batches_sent,
         "api_errors": api_errors,
@@ -745,6 +836,13 @@ def main() -> int:
                              "(offline runs, or when the extract repo is unavailable)")
     parser.add_argument("--workout-ids-cmd", default=WORKOUT_IDS_CMD or None,
                         help="Path to the sibling repo's peloton-workout-ids.sh")
+    parser.add_argument("--no-create-classes", action="store_true",
+                        help="Don't create Peloton-Rides rows for new classes (#42)")
+    parser.add_argument("--max-new-classes", type=int, default=class_rows.DEFAULT_MAX_NEW_CLASSES,
+                        help="Create no class rows at all if more than this many are new")
+    parser.add_argument("--instructor-table-id", default=INSTRUCTOR_TABLE_ID)
+    parser.add_argument("--class-resolve-cmd", default=CLASS_RESOLVE_CMD or None,
+                        help="Path to the sibling repo's peloton-class-resolve.sh")
     args = parser.parse_args()
 
     if not args.token:
@@ -774,6 +872,10 @@ def main() -> int:
         recent=args.recent,
         class_ids=not args.no_class_ids,
         workout_ids_cmd=args.workout_ids_cmd,
+        create_classes=not args.no_create_classes,
+        instructor_table_id=args.instructor_table_id,
+        class_resolve_cmd=args.class_resolve_cmd,
+        max_new_classes=args.max_new_classes,
     )
 
     print(json.dumps(summary, indent=2))

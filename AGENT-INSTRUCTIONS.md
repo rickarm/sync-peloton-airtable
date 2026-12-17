@@ -227,8 +227,9 @@ a message; report it, don't retry in a loop.
 ```bash
 cd ~/Dev/sync-peloton-airtable && OPRUN ./peloton-sync.sh --dry-run
 ```
-Read the JSON. `would_create` should be about the number of rides since the
-last sync; `would_skip_existing` is everything else. **If `would_create` is
+Read the JSON. `would_create` should be about the number of workouts since
+the last sync, of every kind (rides, strength, stretching, yoga and so on),
+not just rides; `would_skip_existing` is everything else. **If `would_create` is
 more than a handful, stop and report the number.** Don't sync.
 
 **3. Sync.**
